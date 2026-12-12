@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from argparse import Namespace
@@ -460,6 +461,197 @@ class MakeReelTest(unittest.TestCase):
         self.assertTrue(info["moov_before_mdat"])
         self.assertFalse(info["has_edit_list"])
         self.assertEqual({t["handler"] for t in info["tracks"]}, {"vide", "soun"})
+        self.assertNotIn("music", res)
+
+
+# ---------------------------------------------------------------- 배경음악(ADR-004 §4)
+
+LOUDNORM_STDERR = """[Parsed_loudnorm_0 @ 0x7f]
+{
+	"input_i" : "-14.33",
+	"input_tp" : "-0.15",
+	"input_lra" : "8.60",
+	"input_thresh" : "-24.47",
+	"output_i" : "-16.96",
+	"output_tp" : "-2.00",
+	"output_lra" : "7.10",
+	"output_thresh" : "-27.10",
+	"normalization_type" : "dynamic",
+	"target_offset" : "-0.04"
+}
+[out#0/null @ 0x7f] video:0KiB audio:3093KiB
+"""
+
+
+class MusicUnitTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_compute_gain_to_target(self):
+        gain, capped = mr.compute_gain(-14.3, -3.7)
+        self.assertAlmostEqual(gain, -2.7)
+        self.assertFalse(capped)
+        gain, capped = mr.compute_gain(-20.0, -6.0)          # 올려도 peak -3.0
+        self.assertAlmostEqual(gain, 3.0)
+        self.assertFalse(capped)
+
+    def test_compute_gain_capped_by_true_peak(self):
+        # -25 LUFS 를 -17 로 +8dB 올리면 peak -4+8=+4 → 클리핑. -1.5 dBTP 까지만 올린다
+        gain, capped = mr.compute_gain(-25.0, -4.0)
+        self.assertTrue(capped)
+        self.assertAlmostEqual(gain, 2.5)
+        self.assertLessEqual(-4.0 + gain, mr.MUSIC_TP_CEILING)
+
+    def test_target_and_ranges_match_policy(self):
+        self.assertTrue(-18 <= mr.MUSIC_TARGET_LUFS <= -16)
+        lo, hi = mr.MUSIC_LUFS_RANGE
+        self.assertTrue(lo <= mr.MUSIC_TARGET_LUFS <= hi)
+        self.assertLess(mr.MUSIC_TP_CEILING, mr.MUSIC_TP_MAX)
+        self.assertLess(mr.MUSIC_TP_MAX, 0)
+        self.assertEqual((mr.FADE_IN, mr.FADE_OUT), (0.5, 1.5))
+
+    def test_parse_loudnorm(self):
+        m = mr.parse_loudnorm(LOUDNORM_STDERR)
+        self.assertEqual((m["lufs"], m["true_peak"], m["lra"]), (-14.33, -0.15, 8.6))
+        with self.assertRaises(mr.ReelError):
+            mr.parse_loudnorm("no json here")
+        with self.assertRaises(mr.ReelError):   # 무음 구간
+            mr.parse_loudnorm(LOUDNORM_STDERR.replace('"-14.33"', '"-inf"'))
+
+    def test_parse_duration(self):
+        self.assertAlmostEqual(mr.parse_duration("  Duration: 00:03:18.90, start: 0.025"), 198.9)
+        self.assertAlmostEqual(mr.parse_duration("Duration: 01:00:01.5,"), 3601.5)
+        self.assertIsNone(mr.parse_duration("Duration: N/A"))
+
+    def test_music_filter_trim_fades_gain(self):
+        f = mr.music_filter(16.5, 12, -4.01)
+        self.assertIn("atrim=start=12:duration=16.5", f)
+        self.assertIn("aresample=48000", f)
+        self.assertIn("channel_layouts=stereo", f)
+        self.assertIn("afade=t=in:st=0:d=0.5", f)
+        self.assertIn("afade=t=out:st=15:d=1.5", f)
+        self.assertIn("volume=-4.01dB", f)
+        # 음량 보정은 페이드 뒤(측정과 같은 구간 기준)
+        self.assertLess(f.index("afade=t=out"), f.index("volume="))
+        self.assertNotIn("volume", mr.music_filter(16.5, 0))
+
+    def test_command_with_music(self):
+        music = mr.Music(path=Path("/x/local/music/a b.mp3"), start=12, gain_db=-4)
+        cmd = mr.build_command("ffmpeg", [Path("01.png"), Path("02.png")], [2.5, 5], "#0E0E0E",
+                               Path("o.mp4"), music)
+        joined = " ".join(cmd)
+        self.assertNotIn("anullsrc", joined)
+        i = cmd.index("file:/x/local/music/a b.mp3")          # 한 인자로, file: 프로토콜 고정
+        self.assertEqual(cmd[i - 1], "-i")
+        self.assertEqual(cmd[i - 3:i - 1], ["-protocol_whitelist", "file"])
+        self.assertIn("[2:a:0]atrim=start=12:duration=7.5", joined)
+        self.assertIn("afade=t=out:st=6:d=1.5", joined)
+        self.assertEqual(cmd[cmd.index("[v]") + 2], "[a]")    # -map [v] -map [a]
+        for frag in ("-c:a aac", "-ar 48000", "-ac 2", "+faststart", "-use_editlist 0",
+                     "-map_metadata -1", "-t 7.5"):
+            self.assertIn(frag, joined)
+
+    def test_check_music_file(self):
+        good = self.root / "a.mp3"
+        good.write_bytes(b"ID3" + b"\x00" * 100)
+        mr.check_music_file(good, 0)
+        cases = {
+            "missing": (self.root / "none.mp3", 0),
+            "dir": (self.root, 0),
+            "ext": (self.root / "a.exe", 0),
+            "negative_start": (good, -1),
+            "empty": (self.root / "e.mp3", 0),
+        }
+        (self.root / "a.exe").write_bytes(b"x")
+        (self.root / "e.mp3").write_bytes(b"")
+        for name, (p, start) in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(mr.ReelError):
+                    mr.check_music_file(p, start)
+
+    def test_cli_music_start_needs_music(self):
+        with self.assertRaises(SystemExit):
+            mr.main(["--cards", "x", "--out", "y.mp4", "--music-start", "5"])
+
+
+class MusicEndToEndTest(unittest.TestCase):
+    """ffmpeg 로 만든 합성 음(사인파)을 '곡'으로 써서 실제 영상을 만들고 다시 잰다."""
+
+    def setUp(self):
+        try:
+            self.ff = mr.find_ffmpeg()
+        except mr.ReelError:
+            self.skipTest("ffmpeg 없음")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        d = self.root / "cards"
+        d.mkdir()
+        for i in range(1, 3):
+            (d / f"{i:02d}.png").write_bytes(png_bytes(1080, 1350))
+        self.cards = d
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def tone(self, name="tone.wav", seconds=8, volume=1.0):
+        p = self.root / "music" / name
+        p.parent.mkdir(exist_ok=True)
+        res = subprocess.run([self.ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                              f"sine=frequency=440:sample_rate=44100:duration={seconds}",
+                              "-af", f"volume={volume},pan=stereo|c0=c0|c1=c0", str(p)],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return p
+
+    def mean_volume(self, path, start, dur):
+        res = subprocess.run([self.ff, "-hide_banner", "-nostats", "-ss", str(start), "-t", str(dur),
+                              "-i", str(path), "-map", "0:a", "-af", "volumedetect", "-f", "null", "-"],
+                             capture_output=True, text=True)
+        import re
+        return float(re.search(r"mean_volume:\s*(-?[\d.]+|-inf)", res.stderr).group(1))
+
+    def test_music_reel_spec_loudness_fades(self):
+        loud = self.tone(volume=6)          # sine 기본 진폭 1/8 x6 = peak 약 -2.5dBFS, 수 LUFS → 내려야 함
+        out = self.root / "reel.mp4"
+        res = mr.make_reel(self.cards, out, "1:2,2:2", ffmpeg=self.ff, log=lambda m: None,
+                           music=loud, music_start=1)
+        self.assertAlmostEqual(res["duration"], 4.0, delta=0.25)
+        info = ql.mp4_info(out)
+        self.assertTrue(info["moov_before_mdat"])
+        self.assertFalse(info["has_edit_list"])
+        self.assertEqual([(t["handler"], t["codec"]) for t in info["tracks"]],
+                         [("vide", "avc1"), ("soun", "mp4a")])
+        m = res["music"]
+        lo, hi = mr.MUSIC_LUFS_RANGE
+        self.assertTrue(lo <= m["lufs"] <= hi, m)
+        self.assertLessEqual(m["true_peak"], mr.MUSIC_TP_MAX)
+        self.assertLess(m["gain_db"], 0)
+        # 페이드: 첫 0.15초와 마지막 0.3초가 가운데보다 확실히 작다
+        mid = self.mean_volume(out, 1.5, 0.5)
+        self.assertLess(self.mean_volume(out, 0, 0.15), mid - 6)
+        self.assertLess(self.mean_volume(out, 3.7, 0.3), mid - 6)
+
+    def test_quiet_music_is_raised(self):
+        quiet = self.tone(volume=0.05)
+        out = self.root / "reel.mp4"
+        res = mr.make_reel(self.cards, out, "1:2,2:2", ffmpeg=self.ff, log=lambda m: None, music=quiet)
+        self.assertGreater(res["music"]["gain_db"], 0)
+        self.assertTrue(mr.MUSIC_LUFS_RANGE[0] <= res["music"]["lufs"] <= mr.MUSIC_LUFS_RANGE[1])
+
+    def test_music_too_short_or_not_audio(self):
+        short = self.tone(seconds=3)
+        out = self.root / "reel.mp4"
+        with self.assertRaises(mr.ReelError):
+            mr.make_reel(self.cards, out, "1:2,2:2", ffmpeg=self.ff, log=lambda m: None, music=short)
+        fake = self.root / "music" / "fake.mp3"
+        fake.write_bytes(b"not audio at all" * 100)
+        with self.assertRaises(mr.ReelError):
+            mr.make_reel(self.cards, out, "1:2,2:2", ffmpeg=self.ff, log=lambda m: None, music=fake)
+        self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

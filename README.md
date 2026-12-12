@@ -12,7 +12,7 @@ queue/<YYYY-MM-DD-slug>/01.jpg ...   1080x1350 JPEG (GitHub Pages 로 공개)
 queue/<YYYY-MM-DD-slug>/reel.mp4     (선택) 릴스 1080x1920. 캐러셀 게시 직후 같은 실행에서 REELS 로 게시
 queue/<YYYY-MM-DD-slug>/posted.json  게시 후 자동 기록(media_id, permalink, 릴스는 "reel"). 있으면 다시 게시하지 않음
 scripts/queue_tool.py                로컬: PNG→JPEG(sips) + 큐 항목 생성(--reel 로 릴스 첨부), approve, list, validate
-scripts/make_reel.py                 로컬: 카드 PNG → 릴스 mp4(1080x1920, 무음, ffmpeg 는 local/venv 의 imageio-ffmpeg)
+scripts/make_reel.py                 로컬: 카드 PNG → 릴스 mp4(1080x1920, 무음 또는 --music 배경음악, ffmpeg 는 local/venv 의 imageio-ffmpeg)
 scripts/publish.py                   게시(run / check), --dry-run
 scripts/ig_api.py                    graph.facebook.com 최소 클라이언트(표준 라이브러리만, 페이지 토큰)
 scripts/setup_token.py               1회용: 단기 토큰 → 만료 없는 페이지 토큰 → gh secret set (대표님 맥에서 실행)
@@ -29,6 +29,7 @@ python3 scripts/queue_tool.py add --series ../content/guns-germs-steel-series.md
     --images ../design/export/ggs-1 --slug 2026-11-16-ggs-1 --at "2026-11-16 07:17"
 # 릴스(선택): ffmpeg 준비는 한 번만 — python3 -m venv local/venv && local/venv/bin/pip install imageio-ffmpeg
 python3 scripts/make_reel.py --cards ../design/export/ggs-1 --out ../design/export/ggs-1/reel.mp4   # --plan "1:2.5,2:5,4:5,7:4"
+#   배경음악: --music local/music/<곡>.mp3 [--music-start 12]  (곡은 docs/MUSIC-CREDITS.md 에 있는 것만)
 python3 scripts/queue_tool.py add ... --reel ../design/export/ggs-1/reel.mp4   # 피드 노출은 --reel-share-to-feed
 python3 scripts/queue_tool.py list
 python3 scripts/queue_tool.py approve 2026-11-16-ggs-1     # 대표님 OK 후에만
