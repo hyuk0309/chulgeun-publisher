@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""출근문장 캐러셀 게시기.
+"""출근문장 캐러셀(+선택 릴스) 게시기.
 
 사용법
   python3 scripts/publish.py run [--dry-run] [--slug SLUG [--ignore-schedule]] [--now ISO]
+  python3 scripts/publish.py run --slug SLUG --reel-only   # 캐러셀은 게시됐고 릴스만 실패했을 때 다시
   python3 scripts/publish.py check            # 토큰·페이지·IG 연결·권한·게시 한도 확인(게시 안 함)
 
 환경변수
@@ -99,9 +100,25 @@ def resolve_user_id(client: InstagramClient, log) -> str:
 
 def find_already_posted(client: InstagramClient, ig_user_id: str,
                         item: ql.QueueItem) -> Optional[dict]:
-    """posted.json 기록이 빠졌더라도 실제 계정에 같은 캡션 글이 있으면 찾아낸다."""
+    """posted.json 기록이 빠졌더라도 실제 계정에 같은 캡션 글이 있으면 찾아낸다.
+
+    릴스(media_product_type=REELS)는 캡션이 같아도 캐러셀로 보지 않는다.
+    """
     for m in client.recent_media(ig_user_id, limit=10):
+        if m.get("media_product_type") == "REELS":
+            continue
         if ql.caption_matches(m.get("caption", ""), item.caption):
+            return m
+    return None
+
+
+def find_already_posted_reel(client: InstagramClient, ig_user_id: str,
+                             item: ql.QueueItem) -> Optional[dict]:
+    """같은 캡션의 릴스가 이미 계정에 있으면 찾아낸다(릴스만 본다)."""
+    for m in client.recent_media(ig_user_id, limit=10):
+        if m.get("media_product_type") != "REELS":
+            continue
+        if ql.caption_matches(m.get("caption", ""), item.reel_caption):
             return m
     return None
 
@@ -197,6 +214,94 @@ def publish_item(item: ql.QueueItem, client: InstagramClient, ig_user_id: str,
     return rec
 
 
+# ------------------------------------------------------------------ 릴스(선택)
+
+REEL_THUMB_OFFSET_MS = 1000      # 표지 질문(첫 장) 구간의 1초 지점을 릴스 표지로
+REEL_POLL_TIMEOUT = 600.0        # 영상 처리는 이미지보다 오래 걸린다
+
+
+def publish_reel(item: ql.QueueItem, client: InstagramClient, ig_user_id: str,
+                 base_url: str, log, check_url=head_check,
+                 poll_interval: float = 15.0, poll_timeout: float = REEL_POLL_TIMEOUT) -> dict:
+    """캐러셀 게시 뒤에 같은 편의 릴스를 올리고 posted.json 의 'reel' 에 기록한다.
+
+    실패하면 ApiError/QueueError 를 그대로 올린다(기록은 호출한 쪽이 남긴다).
+    """
+    reel = item.reel
+    if reel is None:
+        raise ql.QueueError(f"{item.slug}: post.json 에 reel 이 없습니다")
+    if item.reel_posted:
+        log(f"[건너뜀] 릴스: 이미 게시됨 {(item.posted or {}).get('reel', {}).get('permalink')}")
+        return item.posted["reel"]
+
+    for w in ql.validate_reel(item, require_file=True):   # 파일·사양 문제면 QueueError
+        log(f"  경고: {w}")
+    found = find_already_posted_reel(client, ig_user_id, item)
+    if found:
+        log("[복구] 릴스: 같은 캡션의 릴스가 이미 계정에 있습니다 → 기록만 남기고 게시하지 않음")
+        rec = {"status": "published", "media_id": found.get("id"), "permalink": found.get("permalink"),
+               "posted_at": found.get("timestamp"), "recovered": True, "recorded_at": utc_now_iso()}
+        ql.write_posted(item, {**(item.posted or {}), "reel": rec})
+        return rec
+
+    url = ql.media_url(base_url, item, reel["file"])
+    ok, why = check_url(url)
+    if not ok:
+        raise ApiError(f"릴스 영상 URL 을 열 수 없습니다({why}): {url}\n"
+                       f"  → GitHub Pages 배포가 끝났는지, 파일이 커밋됐는지 확인하세요")
+    share = bool(reel.get("share_to_feed", False))
+    cid = client.create_reel(ig_user_id, url, item.reel_caption, share_to_feed=share,
+                             thumb_offset_ms=REEL_THUMB_OFFSET_MS)
+    log(f"  릴스 컨테이너 → {cid} (피드에도 노출: {'예' if share else '아니오'})")
+    client.wait_finished(cid, interval=poll_interval, timeout=poll_timeout)
+    log("  릴스 컨테이너 FINISHED")
+
+    try:
+        media_id = client.media_publish(ig_user_id, cid)
+    except ApiError as e:
+        if not e.transient:
+            raise
+        log(f"  릴스 게시 응답 오류({e}) → 실제로 올라갔는지 확인합니다")
+        found = find_already_posted_reel(client, ig_user_id, item)
+        if not found:
+            raise
+        media_id = found["id"]
+
+    rec = {"status": "published", "media_id": media_id, "permalink": None,
+           "posted_at": utc_now_iso(), "container_id": cid, "share_to_feed": share}
+    ql.write_posted(item, {**(item.posted or {}), "reel": rec})
+    try:
+        info = client.media_info(media_id)
+        rec["permalink"] = info.get("permalink")
+        if info.get("timestamp"):
+            rec["posted_at"] = info["timestamp"]
+        ql.write_posted(item, {**(item.posted or {}), "reel": rec})
+    except ApiError as e:
+        log(f"  경고: 릴스 permalink 조회 실패(게시는 완료): {e}")
+    log(f"[릴스 게시 완료] {item.slug} → {rec.get('permalink') or media_id}")
+    return rec
+
+
+def record_reel_failure(item: ql.QueueItem, err: Exception) -> None:
+    """릴스 실패를 posted.json 에 남긴다. 캐러셀 기록(media_id 등)은 그대로 둔다."""
+    if not item.is_posted:
+        return
+    ql.write_posted(item, {**item.posted, "reel": {
+        "status": "failed", "error": str(err)[:500], "failed_at": utc_now_iso()}})
+
+
+def run_reel(item: ql.QueueItem, client: InstagramClient, ig_user_id: str, base_url: str,
+             log, problems: List[str], check_url=head_check, poll_interval: float = 15.0) -> None:
+    try:
+        publish_reel(item, client, ig_user_id, base_url, log, check_url=check_url,
+                     poll_interval=poll_interval)
+    except (ApiError, ql.QueueError) as e:
+        record_reel_failure(item, e)
+        problems.append(f"{item.slug}: 릴스 실패(캐러셀은 게시됨, 기록 유지): {e}\n"
+                        f"    → 원인을 고친 뒤 수동 실행에서 slug={item.slug}, reel_only=true 로 릴스만 다시 올리세요")
+        log(f"  [릴스 실패] {e}")
+
+
 # ------------------------------------------------------------------ 명령
 
 def describe_plan(item: ql.QueueItem, base_url: str, log) -> None:
@@ -210,6 +315,19 @@ def describe_plan(item: ql.QueueItem, base_url: str, log) -> None:
     first = item.caption.splitlines()[0] if item.caption else ""
     log(f"  캡션 {len(item.caption)}자, 해시태그 {ql.count_hashtags(item.caption)}개, 첫 줄: {first}")
     log("  할 일: 항목 컨테이너 생성 → FINISHED 확인 → CAROUSEL 컨테이너 → media_publish → posted.json 기록")
+    describe_reel(item, base_url, log)
+
+
+def describe_reel(item: ql.QueueItem, base_url: str, log) -> None:
+    reel = item.reel
+    if not reel:
+        return
+    cap = item.reel_caption
+    log(f"  릴스: {ql.media_url(base_url, item, reel['file'])}")
+    log(f"    피드에도 노출(share_to_feed): {'예' if reel.get('share_to_feed') else '아니오'}, "
+        f"캡션 {'별도' if reel.get('caption') else '캐러셀과 같음'} {len(cap)}자")
+    log("    할 일(캐러셀 게시 직후): REELS 컨테이너 → FINISHED 확인 → media_publish → posted.json 'reel' 기록"
+        "(실패해도 캐러셀 기록 유지)")
 
 
 def cmd_run(args, log, client_factory=make_client, check_url=head_check,
@@ -230,14 +348,19 @@ def cmd_run(args, log, client_factory=make_client, check_url=head_check,
 
     problems: List[str] = []
 
+    reel_only = bool(getattr(args, "reel_only", False))
     if args.slug:
         targets = [it for it in items if it.slug == args.slug]
         if not targets:
             log(f"큐에 {args.slug} 가 없습니다")
             return 1
         it = targets[0]
+        if reel_only:
+            return run_reel_only(it, args, base_url, log, client_factory, check_url, poll_interval)
         if it.is_posted:
             log(f"[건너뜀] {it.slug}: 이미 게시됨 {it.posted.get('permalink')}")
+            if it.reel and not it.reel_posted:
+                log("  참고: 릴스는 아직 게시 기록이 없습니다. 릴스만 올리려면 reel_only 를 켜세요")
             return 0
         if not it.approved:
             if not args.dry_run:
@@ -270,7 +393,7 @@ def cmd_run(args, log, client_factory=make_client, check_url=head_check,
     for it in due:
         log(f"\n▶ {it.slug} — {it.data.get('title', '')}")
         try:
-            warnings = ql.validate_item(it, require_images=True)
+            warnings = ql.validate_item(it, require_images=True, include_reel=False)
         except ql.QueueError as e:
             problems.append(str(e))
             log(f"  [오류] {e}")
@@ -279,13 +402,21 @@ def cmd_run(args, log, client_factory=make_client, check_url=head_check,
             log(f"  경고: {w}")
         if args.dry_run:
             describe_plan(it, base_url, log)
+            if it.reel:
+                try:
+                    for w in ql.validate_reel(it, require_file=True):
+                        log(f"    경고(릴스): {w}")
+                except ql.QueueError as e:
+                    problems.append(f"{it.slug}: 릴스 검사 실패(캐러셀은 올라가고 릴스만 실패할 상태): {e}")
+                    log(f"    [오류] 릴스: {e}")
             if args.check_urls:
-                for img in it.images:
-                    u = ql.image_url(base_url, it, img["file"])
+                files = [img["file"] for img in it.images] + ([it.reel["file"]] if it.reel else [])
+                for name in files:
+                    u = ql.media_url(base_url, it, name)
                     ok, why = check_url(u)
-                    log(f"    URL 확인 {'OK' if ok else '실패(' + why + ')'}: {img['file']}")
+                    log(f"    URL 확인 {'OK' if ok else '실패(' + why + ')'}: {name}")
                     if not ok:
-                        problems.append(f"{it.slug}: 이미지 URL 확인 실패 {u} ({why})")
+                        problems.append(f"{it.slug}: URL 확인 실패 {u} ({why})")
             continue
         try:
             if client is None:
@@ -299,6 +430,12 @@ def cmd_run(args, log, client_factory=make_client, check_url=head_check,
         except (ApiError, ql.QueueError) as e:
             problems.append(f"{it.slug}: {e}")
             log(f"  [실패] {e}")
+            continue
+        # 캐러셀이 게시(또는 복구)된 뒤에만 릴스. 실패해도 캐러셀 기록은 그대로다
+        if it.reel and it.is_posted:
+            log(f"\n▶ {it.slug} 릴스")
+            run_reel(it, client, ig_user_id, base_url, log, problems, check_url=check_url,
+                     poll_interval=poll_interval)
 
     if pending:
         log("\n다음 예정:")
@@ -307,6 +444,57 @@ def cmd_run(args, log, client_factory=make_client, check_url=head_check,
             img = "이미지 준비" if ql.images_ready(it) else "이미지 없음"
             log(f"  - {it.scheduled_at.astimezone(ql.KST):%m-%d(%a) %H:%M} {it.slug} [{state}, {img}]")
 
+    if problems:
+        log("\n확인 필요:")
+        for p in problems:
+            log(f"  - {p}")
+        return 1
+    return 0
+
+
+def run_reel_only(it: ql.QueueItem, args, base_url: str, log, client_factory, check_url,
+                  poll_interval: float) -> int:
+    """캐러셀은 게시됐고 릴스만 아직(또는 실패)인 항목의 릴스를 올린다. 캐러셀은 건드리지 않는다."""
+    if not it.reel:
+        log(f"[오류] {it.slug}: post.json 에 reel 이 없습니다")
+        return 1
+    if not it.is_posted:
+        log(f"[보류] {it.slug}: 캐러셀이 아직 게시되지 않았습니다. reel_only 는 캐러셀 게시 뒤에만 씁니다")
+        return 1
+    if it.reel_posted:
+        log(f"[건너뜀] {it.slug}: 릴스 이미 게시됨 {it.posted['reel'].get('permalink')}")
+        return 0
+    if not it.approved:
+        log(f"[보류] {it.slug}: 승인되지 않았습니다")
+        return 1
+    try:
+        warnings = ql.validate_reel(it, require_file=True)
+    except ql.QueueError as e:
+        log(f"  [오류] {e}")
+        return 1
+    for w in warnings:
+        log(f"  경고: {w}")
+    log(f"\n▶ {it.slug} 릴스만")
+    if args.dry_run:
+        describe_reel(it, base_url, log)
+        if args.check_urls:
+            u = ql.media_url(base_url, it, it.reel["file"])
+            ok, why = check_url(u)
+            log(f"    URL 확인 {'OK' if ok else '실패(' + why + ')'}: {it.reel['file']}")
+            return 0 if ok else 1
+        return 0
+    problems: List[str] = []
+    try:
+        client = client_factory(log)
+        ig_user_id = resolve_user_id(client, log)
+    except ConfigError as e:
+        log(f"설정 오류: {e}")
+        return 2
+    except ApiError as e:
+        log(f"  [실패] {e}")
+        return 1
+    run_reel(it, client, ig_user_id, base_url, log, problems, check_url=check_url,
+             poll_interval=poll_interval)
     if problems:
         log("\n확인 필요:")
         for p in problems:
@@ -361,7 +549,7 @@ def cmd_check(args, log, client_factory=make_client,
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="출근문장 인스타그램 캐러셀 게시기(Facebook 로그인 방식)")
+    p = argparse.ArgumentParser(description="출근문장 인스타그램 캐러셀·릴스 게시기(Facebook 로그인 방식)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("run", help="예약 시각이 지난 승인 항목 게시")
@@ -372,7 +560,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--now", help="기준 시각(ISO, 시간대 없으면 KST). 시험용")
     r.add_argument("--base-url", help="이미지 공개 주소 기본값(PAGES_BASE_URL 대신)")
     r.add_argument("--queue-dir", help="큐 폴더(기본 queue/)")
-    r.add_argument("--check-urls", action="store_true", help="dry-run 에서 이미지 URL 열림 확인")
+    r.add_argument("--check-urls", action="store_true", help="dry-run 에서 이미지·영상 URL 열림 확인")
+    r.add_argument("--reel-only", action="store_true",
+                   help="--slug 와 함께: 캐러셀이 게시된 항목의 릴스만 올리기(실패한 릴스 다시)")
 
     sub.add_parser("check", help="토큰·페이지·IG 연결·권한·게시 한도 확인(게시 안 함)")
     return p
@@ -386,6 +576,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.cmd == "run":
             if args.ignore_schedule and not args.slug:
                 log("설정 오류: --ignore-schedule 는 --slug 와 함께만 쓸 수 있습니다")
+                return 2
+            if args.reel_only and not args.slug:
+                log("설정 오류: --reel-only 는 --slug 와 함께만 쓸 수 있습니다")
                 return 2
             return cmd_run(args, log)
         if args.cmd == "check":

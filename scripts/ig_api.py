@@ -59,15 +59,23 @@ def urllib_transport(method: str, url: str, params: Dict[str, str],
         return e.code, body
 
 
+def expected_content_types(url: str) -> Tuple[str, ...]:
+    """주소 확장자로 기대하는 Content-Type 조각. .mp4 는 영상, 나머지는 JPEG."""
+    path = urllib.parse.urlparse(url).path.lower()
+    if path.endswith(".mp4"):
+        return ("video/mp4",)
+    return ("jpeg", "jpg")
+
+
 def head_check(url: str, timeout: float = 30.0) -> Tuple[bool, str]:
-    """공개 이미지 URL 이 열리는지 확인(Meta API 호출 아님)."""
+    """공개 이미지·영상 URL 이 열리는지 확인(Meta API 호출 아님)."""
     req = urllib.request.Request(url, method="HEAD")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             ctype = resp.headers.get("Content-Type", "")
             if resp.status != 200:
                 return False, f"HTTP {resp.status}"
-            if "jpeg" not in ctype and "jpg" not in ctype:
+            if not any(t in ctype for t in expected_content_types(url)):
                 return False, f"Content-Type {ctype!r}"
             return True, "ok"
     except urllib.error.HTTPError as e:
@@ -157,8 +165,10 @@ class InstagramClient(GraphClient):
         return data[0]
 
     def recent_media(self, ig_user_id: str, limit: int = 10) -> List[dict]:
+        """최근 게시물. media_product_type(FEED / REELS)으로 캐러셀과 릴스를 가른다."""
         body = self._call("GET", f"{ig_user_id}/media",
-                          {"fields": "id,caption,permalink,timestamp", "limit": str(limit)})
+                          {"fields": "id,caption,permalink,timestamp,media_type,media_product_type",
+                           "limit": str(limit)})
         return list(body.get("data") or [])
 
     # ------------------------------------------------------------ 게시
@@ -186,6 +196,20 @@ class InstagramClient(GraphClient):
             "children": ",".join(children),
             "caption": caption,
         })
+        return body["id"]
+
+    def create_reel(self, ig_user_id: str, video_url: str, caption: str,
+                    share_to_feed: bool = False, thumb_offset_ms: Optional[int] = None) -> str:
+        """릴스 컨테이너(media_type=REELS). 영상 처리에 시간이 걸리므로 wait_finished 로 기다린다."""
+        params = {
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption,
+            "share_to_feed": "true" if share_to_feed else "false",
+        }
+        if thumb_offset_ms is not None:
+            params["thumb_offset"] = str(int(thumb_offset_ms))
+        body = self._call("POST", f"{ig_user_id}/media", params)
         return body["id"]
 
     def container_status(self, container_id: str) -> dict:

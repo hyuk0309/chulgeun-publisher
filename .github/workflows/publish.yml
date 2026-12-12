@@ -28,6 +28,10 @@ on:
         description: "slug 를 지정했을 때 예약 시각 전이어도 지금 올리기"
         type: boolean
         default: false
+      reel_only:
+        description: "slug 의 릴스만 올리기(캐러셀은 이미 게시, 릴스만 실패했을 때)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # posted.json 기록 커밋
@@ -40,7 +44,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35   # 캐러셀 + 릴스(영상 처리 대기 최대 10분)
     steps:
       - uses: actions/checkout@v5
 
@@ -55,13 +59,14 @@ jobs:
           IN_DRY_RUN: ${{ inputs.dry_run }}
           IN_SLUG: ${{ inputs.slug }}
           IN_IGNORE: ${{ inputs.ignore_schedule }}
+          IN_REEL_ONLY: ${{ inputs.reel_only }}
         run: |
           set -euo pipefail
           if [ -z "${PAGES_BASE_URL:-}" ]; then
             OWNER="$(echo "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')"
             export PAGES_BASE_URL="https://${OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
           fi
-          echo "이미지 주소: $PAGES_BASE_URL/queue/..."
+          echo "이미지·영상 주소: $PAGES_BASE_URL/queue/..."
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$IN_ACTION" = "check" ]; then
             python3 scripts/publish.py check
             exit 0
@@ -71,6 +76,7 @@ jobs:
             if [ "$IN_DRY_RUN" = "true" ]; then ARGS+=(--dry-run --check-urls); fi
             if [ -n "$IN_SLUG" ]; then ARGS+=(--slug "$IN_SLUG"); fi
             if [ "$IN_IGNORE" = "true" ]; then ARGS+=(--ignore-schedule); fi
+            if [ "$IN_REEL_ONLY" = "true" ]; then ARGS+=(--reel-only); fi
           fi
           python3 scripts/publish.py "${ARGS[@]}"
 

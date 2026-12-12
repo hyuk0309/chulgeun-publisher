@@ -5,13 +5,17 @@
   python3 scripts/queue_tool.py add --series ../content/guns-germs-steel-series.md --part 1 \
       --images ../design/export/ggs-1 --slug 2026-11-16-ggs-1 --at "2026-11-16 07:17"
 
+  # 릴스(선택): make_reel.py 로 만든 mp4 를 붙인다. 피드 노출은 기본 끔(--reel-share-to-feed 로 켬)
+  python3 scripts/queue_tool.py add ... --reel ../design/export/ggs-1/reel.mp4
+
   python3 scripts/queue_tool.py approve 2026-11-16-ggs-1   # 대표님 OK 후에만
   python3 scripts/queue_tool.py list
   python3 scripts/queue_tool.py validate   # CI: 미게시 항목 검사
 
 - 캡션은 시리즈 문서의 '### 캡션' 코드 블록을 글자 그대로 가져온다.
 - alt_text 는 '### 카드 문구' 표의 '문구' 칸에서 만든다.
-- 내용(캡션·이미지)이 바뀌면 승인(approved)을 자동으로 해제한다.
+- 내용(캡션·이미지·릴스)이 바뀌면 승인(approved)을 자동으로 해제한다.
+- --reel 을 안 주면 기존 릴스 설정을 그대로 둔다(--no-reel 이면 뺀다).
 - 이미 게시된 항목(posted.json 있음)은 절대 고치지 않는다.
 """
 from __future__ import annotations
@@ -33,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import queue_lib as ql  # noqa: E402
 
 JPEG_QUALITY = 90
+REEL_FILE = "reel.mp4"
 
 
 class ToolError(Exception):
@@ -166,6 +171,8 @@ def cmd_add(args, queue_dir: Path = ql.QUEUE_DIR, log=print) -> int:
         images = [{"file": f"{i:02d}.jpg", "alt_text": a, "sha256": None} for i, a in enumerate(alts, 1)]
         log(f"경고: PNG 가 아직 없습니다({src_dir}). 이미지 {len(images)}장 경로만 큐에 걸어 둡니다")
 
+    reel = build_reel_entry(args, item_dir, old, log)
+
     data = {
         "schema": 1,
         "slug": args.slug,
@@ -177,9 +184,11 @@ def cmd_add(args, queue_dir: Path = ql.QUEUE_DIR, log=print) -> int:
         "images": images,
         "source": {"series": Path(args.series).name, "part": args.part},
     }
+    if reel:
+        data["reel"] = reel
     if old:
         same = (old.get("caption") == caption and old.get("images") == images
-                and old.get("scheduled_at") == scheduled)
+                and old.get("scheduled_at") == scheduled and old.get("reel") == data.get("reel"))
         if old.get("approved") and same:
             data["approved"] = True
             data["approved_at"] = old.get("approved_at")
@@ -194,6 +203,41 @@ def cmd_add(args, queue_dir: Path = ql.QUEUE_DIR, log=print) -> int:
         log(f"경고: {w}")
     log(f"큐 항목 저장: queue/{args.slug}/post.json ({scheduled}, 승인 {'됨' if data['approved'] else '대기'})")
     return 0
+
+
+def build_reel_entry(args, item_dir: Path, old: Optional[dict], log) -> Optional[dict]:
+    """--reel 이면 reel.mp4 로 복사하고 항목을 만든다. 없으면 기존 설정 유지, --no-reel 이면 제거."""
+    reel_arg = getattr(args, "reel", None)
+    dst = item_dir / REEL_FILE
+    if getattr(args, "no_reel", False):
+        if dst.exists():
+            dst.unlink()
+        return None
+    if not reel_arg:
+        prev = (old or {}).get("reel")
+        if prev and getattr(args, "reel_share_to_feed", None) is not None:
+            prev = dict(prev, share_to_feed=bool(args.reel_share_to_feed))
+        return prev
+    src = Path(reel_arg)
+    if not src.exists() or src.suffix.lower() != ".mp4":
+        raise ToolError(f"릴스 파일이 없거나 .mp4 가 아닙니다: {src}")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dst = Path(tmp) / REEL_FILE
+        shutil.copyfile(src, tmp_dst)
+        probe = ql.QueueItem(slug=args.slug, path=Path(tmp), data={"caption": "x", "reel": {"file": REEL_FILE}})
+        for w in ql.validate_reel(probe, require_file=True):
+            log(f"경고(릴스): {w}")
+        shutil.move(str(tmp_dst), dst)
+    prev = (old or {}).get("reel") or {}
+    entry = {"file": REEL_FILE,
+             "share_to_feed": bool(args.reel_share_to_feed) if getattr(args, "reel_share_to_feed", None) is not None
+             else bool(prev.get("share_to_feed", False)),
+             "sha256": sha256(dst)}
+    if prev.get("caption"):
+        entry["caption"] = prev["caption"]
+    info = ql.mp4_info(dst)
+    log(f"릴스 {info['duration']:.1f}초 첨부(피드에도 노출: {'예' if entry['share_to_feed'] else '아니오'})")
+    return entry
 
 
 def cmd_approve(args, queue_dir: Path = ql.QUEUE_DIR, log=print) -> int:
@@ -213,9 +257,14 @@ def cmd_list(args, queue_dir: Path = ql.QUEUE_DIR, log=print) -> int:
     for it in ql.load_queue(queue_dir):
         if it.is_posted:
             state = f"게시됨 {it.posted.get('permalink') or it.posted.get('media_id')}"
+            if it.reel:
+                rstat = (it.posted.get("reel") or {}).get("status")
+                state += {"published": ", 릴스 게시됨", "failed": ", 릴스 실패(reel_only 로 다시)"}.get(
+                    rstat, ", 릴스 기록 없음")
         else:
             state = ("승인됨" if it.approved else "승인 대기") + \
                     (", 이미지 준비" if ql.images_ready(it) else ", 이미지 없음") + \
+                    ((", 릴스 준비" if ql.reel_ready(it) else ", 릴스 파일 없음") if it.reel else "") + \
                     (", 건너뜀(skip)" if it.data.get("skip") else "")
         log(f"{it.scheduled_at:%Y-%m-%d(%a) %H:%M} {it.slug:<22} {state}")
     return 0
@@ -247,6 +296,13 @@ def main(argv=None) -> int:
     a.add_argument("--slug", required=True)
     a.add_argument("--at", required=True, help="게시 시각 KST, 예: '2026-11-09 07:17'")
     a.add_argument("--quality", type=int, default=JPEG_QUALITY)
+    a.add_argument("--reel", help="릴스 mp4(make_reel.py 결과). 큐에 reel.mp4 로 복사")
+    a.add_argument("--no-reel", action="store_true", help="기존 릴스를 뺀다")
+    feed = a.add_mutually_exclusive_group()
+    feed.add_argument("--reel-share-to-feed", dest="reel_share_to_feed", action="store_true", default=None,
+                      help="릴스를 피드(프로필 그리드)에도 노출")
+    feed.add_argument("--reel-reels-only", dest="reel_share_to_feed", action="store_false",
+                      help="릴스 탭에만(기본)")
     ap = sub.add_parser("approve")
     ap.add_argument("slug")
     sub.add_parser("list")

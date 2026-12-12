@@ -27,13 +27,45 @@ def fake_jpeg(width: int = 1080, height: int = 1350) -> bytes:
     return b"\xff\xd8" + app0 + sof0 + b"\xff\xd9"
 
 
+def _box(btype: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", 8 + len(payload)) + btype + payload
+
+
+def _trak(handler: str, codec: str, width: int = 0, height: int = 0, edit_list: bool = False) -> bytes:
+    tkhd = b"\x00\x00\x00\x03" + b"\x00" * 72 + struct.pack(">II", width << 16, height << 16)
+    hdlr = b"\x00" * 8 + handler.encode() + b"\x00" * 12 + b"\x00"
+    entry = _box(codec.encode(), b"\x00" * 8)
+    stsd = b"\x00" * 4 + struct.pack(">I", 1) + entry
+    stbl = _box(b"stbl", _box(b"stsd", stsd))
+    minf = _box(b"minf", stbl)
+    mdia = _box(b"mdia", _box(b"hdlr", hdlr) + minf)
+    parts = _box(b"tkhd", tkhd)
+    if edit_list:
+        parts += _box(b"edts", _box(b"elst", b"\x00" * 8))
+    return _box(b"trak", parts + mdia)
+
+
+def fake_mp4(width: int = 1080, height: int = 1920, seconds: float = 15.0, audio: bool = True,
+             moov_first: bool = True, edit_list: bool = False, video_codec: str = "avc1") -> bytes:
+    """사양 확인용 최소 MP4 상자 구조(ftyp, moov[mvhd, trak…], mdat). 재생은 안 된다."""
+    ftyp = _box(b"ftyp", b"isom" + b"\x00\x00\x02\x00" + b"isomavc1")
+    mvhd = _box(b"mvhd", b"\x00" * 12 + struct.pack(">II", 1000, int(seconds * 1000)) + b"\x00" * 80)
+    traks = _trak("vide", video_codec, width, height, edit_list)
+    if audio:
+        traks += _trak("soun", "mp4a")
+    moov = _box(b"moov", mvhd + traks)
+    mdat = _box(b"mdat", b"\x00" * 64)
+    return ftyp + (moov + mdat if moov_first else mdat + moov)
+
+
 CAPTION = ("결과가 안 좋은 주, \"내가 부족해서\"라고 결론 내리기 전에.\n본문입니다.\n\n"
            "#직장인 #직장인공감 #슬럼프 #총균쇠 #출근문장")
 
 
 def make_item(queue_dir: Path, slug: str, scheduled_at: str, approved: bool = True,
               n_images: int = 3, caption: str = CAPTION, posted: Optional[dict] = None,
-              write_images: bool = True, size=(1080, 1350), extra: Optional[dict] = None) -> Path:
+              write_images: bool = True, size=(1080, 1350), extra: Optional[dict] = None,
+              reel: Optional[dict] = None, reel_bytes: Optional[bytes] = None) -> Path:
     d = queue_dir / slug
     d.mkdir(parents=True, exist_ok=True)
     images = []
@@ -46,6 +78,12 @@ def make_item(queue_dir: Path, slug: str, scheduled_at: str, approved: bool = Tr
             "approved": approved, "caption": caption, "images": images}
     if extra:
         data.update(extra)
+    if reel is not None:
+        data["reel"] = reel
+        if reel_bytes is None:
+            reel_bytes = fake_mp4()
+        if reel_bytes:
+            (d / reel["file"]).write_bytes(reel_bytes)
     (d / "post.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     if posted:
         (d / "posted.json").write_text(json.dumps(posted), encoding="utf-8")
@@ -68,6 +106,7 @@ class FakeGraph:
         self.tokens_used: List[Optional[str]] = []
         self.published: List[str] = []
         self.last_caption = None
+        self.containers: Dict[str, dict] = {}    # 컨테이너 ID -> {kind, caption, params}
         # 토큰·페이지 상태
         self.ig_linked = True
         self.debug_info: Dict[str, dict] = {
@@ -150,7 +189,16 @@ class FakeGraph:
         if method == "POST" and path == f"{UID}/media":
             if params.get("media_type") == "CAROUSEL":
                 self.last_caption = params.get("caption")
-                return 200, {"id": self._id("car")}
+                cid = self._id("car")
+                self.containers[cid] = {"kind": "FEED", "caption": params.get("caption"), "params": params}
+                return 200, {"id": cid}
+            if params.get("media_type") == "REELS":
+                r = self._maybe_fail("reel")
+                if r:
+                    return r
+                cid = self._id("reel")
+                self.containers[cid] = {"kind": "REELS", "caption": params.get("caption"), "params": params}
+                return 200, {"id": cid}
             r = self._maybe_fail("child")
             if r:
                 return r
@@ -158,21 +206,23 @@ class FakeGraph:
                 return 400, {"error": {"message": "Invalid parameter alt_text", "code": 100}}
             return 200, {"id": self._id("child")}
         if method == "POST" and path == f"{UID}/media_publish":
-            if self.publish_side_effect_before_error:
+            cont = self.containers.get(params.get("creation_id"), {"kind": "FEED", "caption": self.last_caption})
+            fail_key = "publish_reel" if cont["kind"] == "REELS" else "publish"
+
+            def do_publish():
                 mid = self._id("media")
                 self.published.append(mid)
-                self.recent.insert(0, {"id": mid, "caption": self.last_caption,
+                self.recent.insert(0, {"id": mid, "caption": cont["caption"],
+                                       "media_product_type": cont["kind"],
                                        "permalink": f"https://www.instagram.com/p/{mid}/",
                                        "timestamp": "2026-11-08T22:18:00+0000"})
-            r = self._maybe_fail("publish")
+                return mid
+            if self.publish_side_effect_before_error:
+                do_publish()
+            r = self._maybe_fail(fail_key)
             if r:
                 return r
-            mid = self._id("media")
-            self.published.append(mid)
-            self.recent.insert(0, {"id": mid, "caption": self.last_caption,
-                                   "permalink": f"https://www.instagram.com/p/{mid}/",
-                                   "timestamp": "2026-11-08T22:18:00+0000"})
-            return 200, {"id": mid}
+            return 200, {"id": do_publish()}
         if method == "GET" and params.get("fields", "").startswith("status_code"):
             seq = self.status_seq.get(path)
             code = seq.pop(0) if seq else self.default_status
