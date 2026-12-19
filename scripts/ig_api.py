@@ -22,7 +22,9 @@ DEFAULT_VERSION = "v27.0"   # 2026-11-07 공식 문서 기준 최신. GRAPH_API_
 PUBLISH_SCOPES = ("instagram_basic", "instagram_content_publish", "pages_read_engagement")
 # 토큰 발급 때 요청할 권한(위 + 페이지 목록 조회 + 사용 사례 기본 포함 권한)
 REQUEST_SCOPES = ("pages_show_list", "pages_read_engagement", "instagram_basic",
-                  "instagram_content_publish", "business_management")
+                  "instagram_content_publish", "business_management", "instagram_manage_insights")
+# 조회수·도달 등 게시물 인사이트(stats.py, ADR-005). 없어도 게시는 된다.
+INSIGHTS_SCOPE = "instagram_manage_insights"
 
 
 class ApiError(Exception):
@@ -243,6 +245,55 @@ class InstagramClient(GraphClient):
     def media_info(self, media_id: str) -> dict:
         return self._call("GET", media_id, {"fields": "id,permalink,timestamp"})
 
+    # ------------------------------------------------------------ 읽기 전용 집계(stats.py, ADR-005)
+
+    MEDIA_STAT_FIELDS = ("id,caption,permalink,timestamp,media_type,media_product_type,"
+                         "like_count,comments_count")
+
+    def account_stats(self, ig_user_id: str) -> dict:
+        """팔로워 수 등 계정 기본 수치(instagram_basic 로 충분)."""
+        return self._call("GET", ig_user_id, {"fields": "id,username,followers_count,follows_count,media_count"})
+
+    def all_media(self, ig_user_id: str, page_size: int = 50, max_pages: int = 20) -> List[dict]:
+        """계정의 모든 게시물(페이지 넘김). 릴스(share_to_feed=false 포함)도 media_product_type=REELS 로 온다."""
+        out: List[dict] = []
+        params = {"fields": self.MEDIA_STAT_FIELDS, "limit": str(page_size)}
+        for _ in range(max_pages):
+            body = self._call("GET", f"{ig_user_id}/media", params)
+            out.extend(body.get("data") or [])
+            paging = body.get("paging") or {}
+            after = (paging.get("cursors") or {}).get("after")
+            if not paging.get("next") or not after:
+                break
+            params = dict(params, after=after)
+        return out
+
+    def media_stat_fields(self, media_id: str) -> dict:
+        return self._call("GET", media_id, {"fields": self.MEDIA_STAT_FIELDS})
+
+    def media_insights(self, media_id: str, metrics: Iterable[str]) -> Dict[str, float]:
+        """GET /{media-id}/insights?metric=a,b,c → {지표명: 값}. 지표 하나라도 미지원이면 ApiError."""
+        body = self._call("GET", f"{media_id}/insights", {"metric": ",".join(metrics)})
+        return parse_insights(body)
+
+
+def parse_insights(body: dict) -> Dict[str, float]:
+    """인사이트 응답에서 값만 꺼낸다. values[0].value 또는 total_value.value 형식 모두 받는다."""
+    out: Dict[str, float] = {}
+    for item in body.get("data") or []:
+        name = item.get("name")
+        if not name:
+            continue
+        val = None
+        values = item.get("values") or []
+        if values and isinstance(values[0], dict):
+            val = values[0].get("value")
+        if val is None:
+            val = (item.get("total_value") or {}).get("value")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            out[name] = val
+    return out
+
 
 # ---------------------------------------------------------------- 토큰 발급(setup_token.py 전용)
 
@@ -318,4 +369,6 @@ def token_health(info: dict, now_ts: int, warn_days: int = TOKEN_WARN_DAYS) -> T
             problems.append(f"게시에 필요한 권한이 빠졌습니다: {', '.join(missing)}")
         else:
             notes.append("게시 권한: 있음")
+        notes.append("인사이트 권한(조회수 집계): " + ("있음" if INSIGHTS_SCOPE in scopes else
+                     "없음 — 게시는 되지만 조회수·도달은 못 읽습니다(SETUP.md 9단계, ADR-005)"))
     return problems, notes

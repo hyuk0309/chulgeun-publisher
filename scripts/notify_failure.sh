@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 워크플로 실패 시 GitHub 이슈를 만들거나(열린 이슈가 있으면) 댓글을 단다.
-# 사용: notify_failure.sh "<제목>"   (GH_TOKEN, GITHUB_REPOSITORY, GITHUB_SERVER_URL, GITHUB_RUN_ID 필요)
+# 사용: notify_failure.sh "<제목>" [라벨(기본 publish-failure)]   (GH_TOKEN, GITHUB_REPOSITORY, GITHUB_SERVER_URL, GITHUB_RUN_ID 필요)
 set -euo pipefail
 TITLE="$1"
-LABEL="publish-failure"
+LABEL="${2:-publish-failure}"
 RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 BODY="자동 실행이 실패했습니다.
 
@@ -14,7 +14,7 @@ BODY="자동 실행이 실패했습니다.
 SETUP.md 의 \"막힐 때\" 표에 자주 나오는 원인과 해결이 있습니다.
 해결되면 이 이슈를 닫아 주세요."
 
-gh label create "$LABEL" --color D93F0B --description "자동 게시·토큰 점검 실패" --force >/dev/null 2>&1 || true
+gh label create "$LABEL" --color D93F0B --description "자동 실행 실패(게시·토큰 점검·조회수 집계)" --force >/dev/null 2>&1 || true
 EXISTING=$(gh issue list --label "$LABEL" --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number' || true)
 if [ -n "${EXISTING}" ]; then
   gh issue comment "$EXISTING" --body "$BODY"

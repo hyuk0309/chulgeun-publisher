@@ -1,0 +1,58 @@
+name: 조회수 집계
+
+# 매일 21:07 KST 에 모든 게시물(카드뉴스·릴스)의 조회·도달·반응과 팔로워 수를 읽어
+# stats/ 에 날짜별로 커밋한다(ADR-005). 읽기 전용(GET)만 쓴다. 게시 워크플로와 따로 돈다.
+
+on:
+  schedule:
+    # 21:07 KST = 12:07 UTC
+    - cron: "7 12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # stats/ 기록 커밋
+  issues: write     # 실패 알림 이슈
+
+concurrency:
+  group: instagram-stats   # 게시(instagram-publish)와 다른 그룹: 서로 막지 않는다
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 지표 읽기(읽기 전용)
+        env:
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          GRAPH_API_VERSION: ${{ vars.GRAPH_API_VERSION }}
+        run: python3 scripts/stats.py collect
+
+      - name: 기록(stats/) 저장
+        if: always()
+        run: |
+          set -euo pipefail
+          git add stats/ 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "새 기록 없음"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "조회수 집계: $(TZ=Asia/Seoul date '+%Y-%m-%d')"
+          for i in 1 2 3 4 5; do
+            if git push; then exit 0; fi
+            git pull --rebase
+            sleep $((i * 5))
+          done
+          echo "::error::stats 푸시 실패. 다음 실행에서 다시 기록합니다."
+          exit 1
+
+      - name: 실패 알림 이슈
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/notify_failure.sh "조회수 집계 실패" stats-failure

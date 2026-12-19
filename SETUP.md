@@ -110,7 +110,7 @@
 6. 대시보드에서 방금 고른 사용 사례의 **맞춤 설정(Customize)** 을 누릅니다.
 7. 왼쪽 메뉴에서 **Facebook 로그인을 통한 API 설정(API setup with Facebook Login)** 을 고릅니다.
    - **"Instagram 로그인을 통한 API 설정"은 고르지 마세요.** 한 앱에는 둘 중 하나만 넣을 수 있고, 그쪽은 인스타 웹 로그인이 필요합니다.
-8. **필요한 모든 권한 추가(Add all required permissions)** 를 누릅니다. 목록에 `business_management`, `instagram_basic`, `instagram_content_publish`, `pages_read_engagement`, `pages_show_list` 가 보이면 됩니다(화면에 `instagram_content_publishing` 처럼 조금 다른 이름이 보여도 괜찮습니다).
+8. **필요한 모든 권한 추가(Add all required permissions)** 를 누릅니다. 목록에 `business_management`, `instagram_basic`, `instagram_content_publish`, `pages_read_engagement`, `pages_show_list` 가 보이면 됩니다. 조회수 집계(ADR-005)를 위해 `instagram_manage_insights` 도 목록에 있어야 합니다(없으면 권한 목록에서 찾아 **추가(Add)**)(화면에 `instagram_content_publishing` 처럼 조금 다른 이름이 보여도 괜찮습니다).
 9. 앱 ID와 앱 시크릿 위치만 확인해 둡니다(9단계에서 씀): 왼쪽 **앱 설정(App settings) → 기본 설정(Basic)** → **앱 ID(App ID)** 숫자, **앱 시크릿 코드(App secret)** 옆 **보기(Show)**(Facebook 비밀번호를 다시 묻습니다). 지금 복사하지 않아도 됩니다.
 
 **앱 심사(App Review)·비즈니스 인증은 하지 않습니다.** 본인 계정에만 쓰므로 개발 모드 그대로 둡니다. 앱을 '라이브(Live)'·'게시(Publish)'로 바꾸지 마세요. "테크 공급자가 되기(Become a Tech Provider)"도 누르지 않습니다.
@@ -176,8 +176,9 @@
 1. 운영용 Facebook 계정으로 로그인한 PC 브라우저에서 https://developers.facebook.com/tools/explorer 접속.
 2. 오른쪽 **Meta 앱(Meta App)** 칸에서 5단계에서 만든 앱(`chulgeun-publisher`)을 고릅니다.
 3. **사용자 또는 페이지(User or Page)** 칸에서 **사용자 토큰 가져오기(Get User Access Token)** 를 고릅니다.
-4. **권한(Permissions)** 칸에 아래 5개를 하나씩 검색해 추가합니다.
-   `pages_show_list`, `pages_read_engagement`, `instagram_basic`, `instagram_content_publish`, `business_management`
+4. **권한(Permissions)** 칸에 아래 6개를 하나씩 검색해 추가합니다.
+   `pages_show_list`, `pages_read_engagement`, `instagram_basic`, `instagram_content_publish`, `business_management`, `instagram_manage_insights`
+   - `instagram_manage_insights` 는 조회수 집계용입니다(없어도 게시는 됩니다).
 5. **Generate Access Token(액세스 토큰 생성)** 을 누릅니다. Facebook 창이 뜹니다(인스타 로그인 창이 아닙니다).
    - "○○님으로 계속" → 계속.
    - 페이지를 고르는 화면: **출근문장** 체크.
@@ -234,6 +235,11 @@
 - 현재 예약: 11/16(월) 1편, 11/18(수) 2편, 11/20(금) 3편 — **모두 승인 대기**입니다. 승인 전에는 시각이 돼도 올라가지 않습니다.
 - 지금 바로 올려 보고 싶다면: Run workflow → action **run**, dry_run **체크 해제**, slug 입력, ignore_schedule 체크. **이 경우 인스타에 실제로 공개 게시됩니다.**
 - 첫 게시 뒤 인스타 피드에서 8장 순서·캡션을 눈으로 확인해 주세요. 첫 2주는 매번 확인을 권장합니다.
+
+### 10-5. 조회수 집계(자동, ADR-005)
+- 매일 21:07에 **조회수 집계** 워크플로가 모든 게시물의 조회·도달·반응과 팔로워 수를 읽어 `stats/summary.md`(사람이 읽는 표)와 `stats/*.csv`(날짜별 원자료)에 기록합니다. 읽기만 하고 인스타에 아무것도 올리지 않습니다.
+- 실패하면 "조회수 집계 실패" 이슈가 생깁니다. 게시에는 영향이 없습니다.
+- 로그에 `인사이트 권한(instagram_manage_insights): 없음` 이 나오면 9단계를 권한 6개로 다시 하세요.
 
 ### 10-4. 주간 토큰 점검(자동)
 - 매주 일요일 03:17에 **토큰 점검** 워크플로가 토큰·페이지 연결·권한을 확인합니다(게시 안 함). 문제가 있을 때만 이슈가 생깁니다. 원하면 왼쪽 **토큰 점검** → Run workflow 로 지금 한 번 돌려 볼 수 있습니다.

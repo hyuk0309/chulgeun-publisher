@@ -18,8 +18,9 @@ scripts/ig_api.py                    graph.facebook.com 최소 클라이언트(�
 scripts/setup_token.py               1회용: 단기 토큰 → 만료 없는 페이지 토큰 → gh secret set (대표님 맥에서 실행)
 scripts/mac_trigger.sh               맥 launchd 예약 트리거: 할 일 있을 때만 publish.yml dispatch
 scripts/remote_due.py                원격 main 큐 기준 '지금 올릴 항목' 판정(게시 안 함)
+scripts/stats.py                     조회수·반응 집계(읽기 전용, ADR-005) → stats/summary.md, stats/*.csv
 ops/launchd/                         트리거 plist 원본 + install.sh
-.github/workflows/                   publish(맥이 dispatch, schedule 07:17·09:17 KST는 백업), token-check(매주 일 03:17, 게시 안 함), ci
+.github/workflows/                   publish(맥이 dispatch, schedule 07:17·09:17 KST는 백업), token-check(매주 일 03:17, 게시 안 함), stats(매일 21:07 조회수 집계, 읽기 전용), ci
 ```
 
 ## 자주 쓰는 명령(로컬, Python 3.9+, 외부 패키지 없음)
